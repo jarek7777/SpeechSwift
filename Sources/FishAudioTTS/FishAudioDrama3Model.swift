@@ -18,6 +18,7 @@ public final class FishAudioDrama3Model: SpeechGenerationModel, @unchecked Senda
     let network: Drama3Network
     let codec: FishAudioCodec
     let inference = InferenceGate()
+    let prefixStore = Drama3PrefixStore()
 
     private init(config: FishAudioDrama3Config, directory: URL, tokenizer: FishAudioTokenizer,
                  network: Drama3Network, codec: FishAudioCodec, memoryOptions: FishAudioMemoryOptions) {
@@ -106,7 +107,8 @@ public final class FishAudioDrama3Model: SpeechGenerationModel, @unchecked Senda
         let input = try validatedInput(text: text, references: references, history: history, options: options)
         let permit = try await inference.acquire()
         defer { memoryOptions.trimCache(); permit.release() }
-        let codes = try network.generate(input, options: options, memoryOptions: memoryOptions)
+        let codes = try network.generate(input, options: options, memoryOptions: memoryOptions,
+                                         prefix: prefix(text: text, input: input))
         memoryOptions.trimCache()
         try Task.checkCancellation()
         let samples = try codec.decode(codes)
@@ -130,7 +132,8 @@ public final class FishAudioDrama3Model: SpeechGenerationModel, @unchecked Senda
         let input = try validatedInput(text: text, references: references, history: history, options: options)
         let permit = try await inference.acquire()
         defer { memoryOptions.trimCache(); permit.release() }
-        return try network.generate(input, options: options, memoryOptions: memoryOptions)
+        return try network.generate(input, options: options, memoryOptions: memoryOptions,
+                                    prefix: prefix(text: text, input: input))
     }
 
     public func encodeReferencePrompt(audio: [Float], sampleRate: Int, text: String) async throws -> FishAudioReferencePrompt {
@@ -143,6 +146,15 @@ public final class FishAudioDrama3Model: SpeechGenerationModel, @unchecked Senda
         try Task.checkCancellation()
         let codes = try codec.encode(audio: audio, sampleRate: sampleRate)
         return try FishAudioReferencePrompt(text: text, codes: codes.codes)
+    }
+
+    /// Shared prompt prefix: everything before the user text. Each literal is encoded
+    /// separately by `FishAudioDrama3Prompt.build`, so the tail length is exact.
+    func prefix(text: String, input: FishAudioModelInput) -> Drama3Prefix {
+        let tail = tokenizer.encode(FishAudioDrama3Prompt.withSpeaker(text)).count
+            + tokenizer.encode(FishAudioDrama3Prompt.messageEnd).count
+            + tokenizer.encode(FishAudioDrama3Prompt.generationStart).count
+        return Drama3Prefix(store: prefixStore, length: max(0, input.tokenCount - tail))
     }
 
     func validatedInput(text: String, references: [FishAudioReferencePrompt], history: [FishAudioReferencePrompt],

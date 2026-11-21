@@ -91,7 +91,8 @@ private actor Drama3StreamState {
                 permit = try await model.inference.acquire()
                 try Task.checkCancellation()
                 generator = try Drama3FrameGenerator(network: model.network, input: input, options: options,
-                                                     memoryOptions: model.memoryOptions)
+                                                     memoryOptions: model.memoryOptions,
+                                                     prefix: model.prefix(text: text, input: input))
             }
             var codes = Array(repeating: [Int](), count: model.config.tower.codebookCount)
             while codes[0].count < options.streamingChunkFrames {

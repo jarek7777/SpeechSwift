@@ -154,11 +154,19 @@ final class Drama3DeltaNet: Module {
     }
 
     func callAsFunction(_ x: MLXArray, cache: Drama3Cache) -> MLXArray {
+        let (out, convolution, recurrent) = step(x, convolution: cache.convolution, recurrent: cache.recurrent)
+        cache.convolution = convolution
+        cache.recurrent = recurrent
+        return out
+    }
+
+    /// Pure form (state in, state out) so the single-token decode step can be compiled.
+    func step(_ x: MLXArray, convolution: MLXArray?, recurrent: MLXArray?) -> (MLXArray, MLXArray, MLXArray) {
         let t = config, b = x.dim(0), n = x.dim(1), keyWidth = t.keyHeads * t.keyDim
         let projected = qkv(x), channels = projected.dim(-1)
-        let history = cache.convolution ?? .zeros([b, t.convKernel - 1, channels], dtype: projected.dtype)
+        let history = convolution ?? .zeros([b, t.convKernel - 1, channels], dtype: projected.dtype)
         let padded = concatenated([history, projected], axis: 1)
-        cache.convolution = padded[0..., (padded.dim(1) - t.convKernel + 1)..., 0...]
+        let nextConvolution = padded[0..., (padded.dim(1) - t.convKernel + 1)..., 0...]
         let mixed = silu(MLX.conv1d(padded, conv1d.weight, groups: channels))
         let parts = split(mixed, indices: [keyWidth, 2 * keyWidth], axis: -1)
         // The reference adds epsilon to the sum of squares, rather than its mean.
@@ -171,13 +179,12 @@ final class Drama3DeltaNet: Module {
         let v = parts[2].reshaped(b, n, t.valueHeads, t.valueDim)
         let (core, state) = gatedDeltaUpdate(q: q, k: k, v: v.asType(.float32),
                                             a: decay(x).asType(.float32), b: beta(x).asType(.float32),
-                                            aLog: aLog.asType(.float32), dtBias: dtBias.asType(.float32), state: cache.recurrent)
-        cache.recurrent = state
+                                            aLog: aLog.asType(.float32), dtBias: dtBias.asType(.float32), state: recurrent)
         let gate = z(x).reshaped(b, n, t.valueHeads, t.valueDim)
         let cf = core.asType(x.dtype).asType(.float32)
         let normalized = (cf * rsqrt((cf * cf).mean(axis: -1, keepDims: true) + t.normEps)).asType(x.dtype)
         let gated = ((normalized * norm.weight).asType(.float32) * silu(gate.asType(.float32))).asType(x.dtype)
-        return output(gated.reshaped(b, n, t.valueHeads * t.valueDim))
+        return (output(gated.reshaped(b, n, t.valueHeads * t.valueDim)), nextConvolution, state)
     }
 }
 
@@ -241,7 +248,30 @@ final class Drama3TextLayer: Module {
         _mlp.wrappedValue = Drama3MoE(c, path + ".mlp")
         super.init()
     }
+    static let compileEnabled = ProcessInfo.processInfo.environment["FISH_NO_COMPILE"] == nil
+    // Single-token decode compiled once per layer (fixed shapes): fuses the many small
+    // elementwise ops, which otherwise dominate host-side dispatch time.
+    private lazy var compiledDelta = compile { [unowned self] a in
+        let (mixed, convolution, recurrent) = self.delta!.step(self.inputNorm(a[0]), convolution: a[1], recurrent: a[2])
+        let hidden = a[0] + mixed
+        return [hidden + self.mlp(self.postNorm(hidden)), convolution, recurrent]
+    }
+    private lazy var compiledFeedForward = compile { [unowned self] (hidden: MLXArray) -> MLXArray in
+        hidden + self.mlp(self.postNorm(hidden))
+    }
+
     func callAsFunction(_ x: MLXArray, cache: Drama3Cache) -> MLXArray {
+        if Self.compileEnabled, x.dim(1) == 1 {
+            if delta != nil, let convolution = cache.convolution, let recurrent = cache.recurrent {
+                let out = compiledDelta([x, convolution, recurrent])
+                cache.convolution = out[1]
+                cache.recurrent = out[2]
+                return out[0]
+            }
+            if let attention {
+                return compiledFeedForward(x + attention(inputNorm(x), cache: cache))
+            }
+        }
         let input = inputNorm(x)
         let mixed = attention.map { $0(input, cache: cache) } ?? delta!(input, cache: cache)
         let hidden = x + mixed

@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 
 public struct FishAudioDrama3Options: Sendable {
     public var maxFrames: Int
@@ -8,12 +9,18 @@ public struct FishAudioDrama3Options: Sendable {
     public var topP: Float
     public var seed: UInt64
     public var streamingChunkFrames: Int
+    /// Sample on the GPU and pipeline frames (one host sync per frame, next frame's
+    /// graph built while the GPU computes the current one). Same sampling
+    /// distribution as the CPU path, different random stream.
+    public var gpuSampling: Bool
 
     public init(maxFrames: Int = 2_048, minFrames: Int = 1, temperature: Float = 1,
-                topK: Int = 30, topP: Float = 0.9, seed: UInt64 = 0, streamingChunkFrames: Int = 3) {
+                topK: Int = 30, topP: Float = 0.9, seed: UInt64 = 0, streamingChunkFrames: Int = 3,
+                gpuSampling: Bool = true) {
         self.maxFrames = maxFrames; self.minFrames = minFrames; self.temperature = temperature
         self.topK = topK; self.topP = topP; self.seed = seed
         self.streamingChunkFrames = streamingChunkFrames
+        self.gpuSampling = gpuSampling
     }
 
     public func validate() throws {
@@ -62,5 +69,59 @@ struct Drama3Sampler {
             if draw < mass { return index }
         }
         return kept.last!
+    }
+}
+
+/// GPU sampler with the same distribution as `Drama3Sampler.sample`: top-k and
+/// top-p over the full (temperature-scaled) distribution, dropping the token that
+/// crosses top-p, rank 0 always kept; a suppressed index gets zero mass.
+/// Only the top-k candidates are sorted; normalisation uses logsumexp over all tokens.
+struct Drama3GPUSampler {
+    var key: MLXArray
+    private var suppressMasks: [Int: MLXArray] = [:]
+    private var kernels: [String: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
+
+    init(seed: UInt64) { key = MLX.key(seed) }
+
+    private mutating func kernel(temperature: Float, topK: Int, topP: Float) -> @Sendable ([MLXArray]) -> [MLXArray] {
+        let id = "\(temperature)/\(topK)/\(topP)"
+        if let k = kernels[id] { return k }
+        let t = max(temperature, 1e-5)
+        // inputs: logits [V] float32 (suppressed already -inf), uniform-noise key
+        let k = compile { (a: [MLXArray]) -> [MLXArray] in
+            let scaled = a[0] / t
+            let total = logSumExp(scaled, axis: -1, keepDims: true)
+            let k = min(topK, scaled.dim(-1))
+            let candidates = argPartition(-scaled, kth: k - 1, axis: -1)[..<k]
+            let candidateLogits = take(scaled, candidates)
+            let order = argSort(-candidateLogits)
+            let sorted = take(candidateLogits, order)
+            let cumulative = cumsum(exp(sorted - total))
+            let ranks = MLXArray(Int32(0)..<Int32(k))
+            let keep = (ranks .== 0) .|| (cumulative .<= topP)
+            let pick = MLX.categorical(MLX.where(keep, sorted, MLXArray(-Float.infinity)), key: a[1])
+            return [take(take(candidates, order), pick).asType(.int32)]
+        }
+        kernels[id] = k
+        return k
+    }
+
+    mutating func sample(_ logits: MLXArray, temperature: Float, topK: Int, topP: Float,
+                         suppressed: Int? = nil) -> MLXArray {
+        var l = logits.asType(.float32).reshaped(-1)
+        if let suppressed {
+            let count = l.dim(0)
+            let mask = suppressMasks[suppressed] ?? {
+                var values = [Float](repeating: 0, count: count)
+                values[suppressed] = -Float.infinity
+                return MLXArray(values)
+            }()
+            suppressMasks[suppressed] = mask
+            l = l + mask
+        }
+        if temperature == 0 || topK == 1 { return argMax(l).asType(.int32) }
+        let (next, draw) = MLX.split(key: key)
+        key = next
+        return kernel(temperature: temperature, topK: topK, topP: topP)([l, draw])[0]
     }
 }

@@ -59,8 +59,12 @@ final class Drama3TowerBlock: Module {
         _feedForward.wrappedValue = Drama3TowerMLP(c, path + ".feed_forward")
         super.init()
     }
+    private lazy var compiledFeedForward = compile { [unowned self] (h: MLXArray) -> MLXArray in
+        h + self.feedForward(self.ffnNorm(h))
+    }
     func callAsFunction(_ x: MLXArray, cache: Drama3Cache) -> MLXArray {
         let h = x + attention(attentionNorm(x), cache: cache)
+        if Drama3TextLayer.compileEnabled, x.dim(1) == 1 { return compiledFeedForward(h) }
         return h + feedForward(ffnNorm(h))
     }
 }
@@ -164,6 +168,22 @@ final class Drama3Tower: Module {
             h = layer(h, codes: MLXArray([Int32(codes.last!)]).reshaped(1, 1), semantic: semantic,
                       cache: caches[sharedLayers.count + index])
             codes.append(try sample(heads[index](h)))
+        }
+        return codes
+    }
+}
+
+extension Drama3Tower {
+    /// GPU variant of `decode`: codes stay on the device, no host sync.
+    /// Returns `[code] + residual codes`, each shaped [1, 1] int32.
+    func decodeLazy(_ hidden: MLXArray, code: MLXArray, frame: MLXArray, caches: [Drama3Cache],
+                    sample: (MLXArray) -> MLXArray) -> [MLXArray] {
+        let semantic = MLXArray.ones([1, 1], dtype: .bool)
+        var codes = [code]
+        var h = enrich(hidden, code: code, semantic: semantic, frames: frame, caches: caches)
+        for (index, layer) in residualLayers.enumerated() {
+            h = layer(h, codes: codes.last!, semantic: semantic, cache: caches[sharedLayers.count + index])
+            codes.append(sample(heads[index](h)).reshaped(1, 1))
         }
         return codes
     }
