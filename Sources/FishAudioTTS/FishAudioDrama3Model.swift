@@ -154,6 +154,7 @@ public final class FishAudioDrama3Model: SpeechGenerationModel, @unchecked Senda
         let tail = tokenizer.encode(FishAudioDrama3Prompt.withSpeaker(text)).count
             + tokenizer.encode(FishAudioDrama3Prompt.messageEnd).count
             + tokenizer.encode(FishAudioDrama3Prompt.generationStart).count
+        guard prefixStore.isEnabled else { return Drama3Prefix(store: prefixStore, length: 0) }
         return Drama3Prefix(store: prefixStore, length: max(0, input.tokenCount - tail))
     }
 

@@ -9,6 +9,10 @@ public struct FishAudioDrama3Options: Sendable {
     public var topP: Float
     public var seed: UInt64
     public var streamingChunkFrames: Int
+    /// Growing chunk sizes for streaming (frames per delivery; the last size repeats).
+    /// Small first chunk = early first audio, larger later chunks = fewer decoder calls.
+    /// Empty = every chunk has `streamingChunkFrames` frames.
+    public var streamingChunkSchedule: [Int]
     /// Sample on the GPU and pipeline frames (one host sync per frame, next frame's
     /// graph built while the GPU computes the current one). Same sampling
     /// distribution as the CPU path, different random stream.
@@ -16,19 +20,29 @@ public struct FishAudioDrama3Options: Sendable {
 
     public init(maxFrames: Int = 2_048, minFrames: Int = 1, temperature: Float = 1,
                 topK: Int = 30, topP: Float = 0.9, seed: UInt64 = 0, streamingChunkFrames: Int = 3,
-                gpuSampling: Bool = true) {
+                gpuSampling: Bool = true, streamingChunkSchedule: [Int] = []) {
         self.maxFrames = maxFrames; self.minFrames = minFrames; self.temperature = temperature
         self.topK = topK; self.topP = topP; self.seed = seed
         self.streamingChunkFrames = streamingChunkFrames
+        self.streamingChunkSchedule = streamingChunkSchedule
         self.gpuSampling = gpuSampling
     }
 
     public func validate() throws {
         guard (1...8_192).contains(maxFrames), (0...maxFrames).contains(minFrames),
               temperature.isFinite, temperature >= 0, topP.isFinite, topP > 0, topP <= 1,
-              (1...4_097).contains(topK), (1...128).contains(streamingChunkFrames) else {
+              (1...4_097).contains(topK), (1...128).contains(streamingChunkFrames),
+              streamingChunkSchedule.allSatisfy({ (1...128).contains($0) }) else {
             throw FishAudioError.invalidInput("Invalid Drama 3 sampling or streaming options")
         }
+    }
+}
+
+extension FishAudioDrama3Options {
+    /// Frames in streaming chunk number `index` (0-based).
+    func streamingChunkSize(at index: Int) -> Int {
+        guard let last = streamingChunkSchedule.last else { return streamingChunkFrames }
+        return index < streamingChunkSchedule.count ? streamingChunkSchedule[index] : last
     }
 }
 

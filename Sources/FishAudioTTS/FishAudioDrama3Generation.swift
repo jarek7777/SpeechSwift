@@ -33,6 +33,29 @@ final class Drama3PrefixStore: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [Entry] = []   // most recent last
     private let capacity = 4
+    /// Kill switch: `FISH_DRAMA3_PREFIX_CACHE=0` disables prefix reuse (full prefill per request).
+    let isEnabled: Bool
+    private var _reuseSnapshots = true
+    private var _restoresRecurrentState = true
+    private var _hits = 0
+
+    init(isEnabled: Bool = ProcessInfo.processInfo.environment["FISH_DRAMA3_PREFIX_CACHE"] != "0") {
+        self.isEnabled = isEnabled
+    }
+
+    /// Test hook: false = snapshots are still saved (same prefill chunk boundaries) but never restored.
+    var reuseSnapshots: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _reuseSnapshots }
+        set { lock.lock(); _reuseSnapshots = newValue; lock.unlock() }
+    }
+    /// Test hook (sensitivity control): false = restore drops the GatedDeltaNet
+    /// convolution/recurrent states, which must change the generated audio.
+    var restoresRecurrentState: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _restoresRecurrentState }
+        set { lock.lock(); _restoresRecurrentState = newValue; lock.unlock() }
+    }
+    /// Number of successful restores.
+    var hits: Int { lock.lock(); defer { lock.unlock() }; return _hits }
 
     private static func copy(_ caches: [Drama3Cache]) -> [Drama3Cache] {
         caches.map { c in
@@ -44,12 +67,17 @@ final class Drama3PrefixStore: @unchecked Sendable {
 
     func restore(rows: [[Int32]], position: Int) -> (backbone: [Drama3Cache], tower: [Drama3Cache])? {
         lock.lock(); defer { lock.unlock() }
-        guard let index = entries.lastIndex(where: { e in
+        guard _reuseSnapshots, let index = entries.lastIndex(where: { e in
             e.rows[0].count == position + 1 && zip(e.rows, rows).allSatisfy { $0 == Array($1.prefix(position + 1)) }
         }) else { return nil }
         let entry = entries.remove(at: index)
         entries.append(entry)
-        return (Self.copy(entry.backbone), Self.copy(entry.tower))
+        _hits += 1
+        let backbone = Self.copy(entry.backbone), tower = Self.copy(entry.tower)
+        if !_restoresRecurrentState {
+            for c in backbone + tower { c.convolution = nil; c.recurrent = nil }
+        }
+        return (backbone, tower)
     }
 
     func save(rows: [[Int32]], position: Int, backbone: [Drama3Cache], tower: [Drama3Cache]) {

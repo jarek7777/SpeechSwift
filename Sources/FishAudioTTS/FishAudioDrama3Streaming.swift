@@ -66,6 +66,7 @@ private actor Drama3StreamState {
     var generator: Drama3FrameGenerator?
     var decoder = FishAudioCodecStreamingState()
     var emittedFrames = 0
+    var emittedChunks = 0
     var start: Double?
     var finished = false
     var advancing = false
@@ -95,7 +96,8 @@ private actor Drama3StreamState {
                                                      prefix: model.prefix(text: text, input: input))
             }
             var codes = Array(repeating: [Int](), count: model.config.tower.codebookCount)
-            while codes[0].count < options.streamingChunkFrames {
+            let chunkFrames = options.streamingChunkSize(at: emittedChunks)
+            while codes[0].count < chunkFrames {
                 guard let frame = try generator!.next() else { finished = true; break }
                 for i in codes.indices { codes[i].append(frame[i]) }
             }
@@ -105,6 +107,7 @@ private actor Drama3StreamState {
             let chunk = AudioChunk(samples: samples, sampleRate: model.sampleRate, frameIndex: emittedFrames,
                                    isFinal: finished, elapsedTime: ProcessInfo.processInfo.systemUptime - start!)
             emittedFrames += codes[0].count
+            emittedChunks += 1
             // Exact chunk multiples finish with an empty marker after EOS.
             // Admission remains held until the final callback returns.
             return chunk
